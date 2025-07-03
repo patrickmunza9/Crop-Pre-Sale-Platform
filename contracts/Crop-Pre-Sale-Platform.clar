@@ -8,7 +8,11 @@
 (define-constant ERR_ALREADY_REFUNDED (err u106))
 (define-constant ERR_CANNOT_REFUND (err u107))
 (define-constant ERR_INVALID_PRICE (err u108))
+(define-constant ERR_ALREADY_REVIEWED (err u109))
+(define-constant ERR_NOT_DELIVERED (err u110))
+(define-constant ERR_INVALID_RATING (err u111))
 
+(define-data-var next-review-id uint u1)
 (define-data-var next-crop-id uint u1)
 (define-data-var next-order-id uint u1)
 
@@ -206,3 +210,80 @@
   (match (map-get? crops crop-id)
     crop (ok (>= stacks-block-height (get delivery-deadline crop)))
     ERR_CROP_NOT_FOUND))
+
+
+
+(define-map reviews
+  uint
+  {
+    buyer: principal,
+    crop-id: uint,
+    order-id: uint,
+    rating: uint,
+    comment: (string-ascii 200),
+    review-block: uint
+  }
+)
+
+(define-map crop-reviews
+  uint
+  (list 50 uint)
+)
+
+(define-map order-reviewed
+  uint
+  bool
+)
+
+(define-public (submit-review 
+  (order-id uint)
+  (rating uint)
+  (comment (string-ascii 200)))
+  (let (
+    (order (unwrap! (map-get? orders order-id) ERR_CROP_NOT_FOUND))
+    (review-id (var-get next-review-id)))
+    
+    (asserts! (is-eq tx-sender (get buyer order)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-delivered order) ERR_NOT_DELIVERED)
+    (asserts! (not (default-to false (map-get? order-reviewed order-id))) ERR_ALREADY_REVIEWED)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+    
+    (map-set reviews review-id {
+      buyer: tx-sender,
+      crop-id: (get crop-id order),
+      order-id: order-id,
+      rating: rating,
+      comment: comment,
+      review-block: stacks-block-height
+    })
+    
+    (map-set crop-reviews (get crop-id order)
+      (unwrap! (as-max-len?
+        (append (default-to (list) (map-get? crop-reviews (get crop-id order))) review-id)
+        u50)
+        ERR_INVALID_AMOUNT))
+    
+    (map-set order-reviewed order-id true)
+    (var-set next-review-id (+ review-id u1))
+    (ok review-id)))
+
+(define-read-only (get-review (review-id uint))
+  (map-get? reviews review-id))
+
+(define-read-only (get-crop-reviews (crop-id uint))
+  (default-to (list) (map-get? crop-reviews crop-id)))
+
+(define-read-only (calculate-crop-rating (crop-id uint))
+  (let ((review-ids (get-crop-reviews crop-id)))
+    (if (is-eq (len review-ids) u0)
+      (ok u0)
+      (let ((total-rating (fold + (map get-review-rating review-ids) u0)))
+        (ok (/ total-rating (len review-ids)))))))
+
+(define-read-only (get-review-rating (review-id uint))
+  (match (map-get? reviews review-id)
+    review (get rating review)
+    u0))
+
+(define-read-only (has-reviewed-order (order-id uint))
+  (default-to false (map-get? order-reviewed order-id)))
