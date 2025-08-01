@@ -12,6 +12,15 @@
 (define-constant ERR_NOT_DELIVERED (err u110))
 (define-constant ERR_INVALID_RATING (err u111))
 
+(define-constant ERR_NO_INSURANCE (err u112))
+(define-constant ERR_CLAIM_EXISTS (err u113))
+(define-constant ERR_CLAIM_EXPIRED (err u114))
+(define-constant ERR_CLAIM_NOT_FOUND (err u115))
+(define-constant ERR_MEDIATION_ACTIVE (err u116))
+
+(define-data-var next-insurance-id uint u1)
+(define-data-var next-claim-id uint u1)
+
 (define-data-var next-review-id uint u1)
 (define-data-var next-crop-id uint u1)
 (define-data-var next-order-id uint u1)
@@ -287,3 +296,118 @@
 
 (define-read-only (has-reviewed-order (order-id uint))
   (default-to false (map-get? order-reviewed order-id)))
+
+
+(define-map crop-insurance
+  uint
+  {
+    farmer: principal,
+    insurance-amount: uint,
+    coverage-percentage: uint,
+    is-active: bool
+  }
+)
+
+(define-map quality-claims
+  uint
+  {
+    buyer: principal,
+    crop-id: uint,
+    order-id: uint,
+    claim-amount: uint,
+    reason: (string-ascii 200),
+    claim-block: uint,
+    is-resolved: bool,
+    payout-amount: uint
+  }
+)
+
+(define-map order-insurance-claims
+  uint
+  uint
+)
+
+(define-public (create-crop-insurance 
+  (crop-id uint)
+  (coverage-percentage uint))
+  (let (
+    (crop (unwrap! (map-get? crops crop-id) ERR_CROP_NOT_FOUND))
+    (insurance-amount (/ (* (get total-quantity crop) (get price-per-unit crop) coverage-percentage) u100)))
+    
+    (asserts! (is-eq tx-sender (get farmer crop)) ERR_NOT_AUTHORIZED)
+    (asserts! (and (>= coverage-percentage u10) (<= coverage-percentage u50)) ERR_INVALID_AMOUNT)
+    (asserts! (is-none (map-get? crop-insurance crop-id)) ERR_INVALID_AMOUNT)
+    
+    (try! (stx-transfer? insurance-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set crop-insurance crop-id {
+      farmer: tx-sender,
+      insurance-amount: insurance-amount,
+      coverage-percentage: coverage-percentage,
+      is-active: true
+    })
+    
+    (ok true)))
+
+(define-public (file-quality-claim
+  (order-id uint)
+  (reason (string-ascii 200)))
+  (let (
+    (order (unwrap! (map-get? orders order-id) ERR_CROP_NOT_FOUND))
+    (insurance (unwrap! (map-get? crop-insurance (get crop-id order)) ERR_NO_INSURANCE))
+    (claim-id (var-get next-claim-id))
+    (claim-amount (/ (* (get total-paid order) (get coverage-percentage insurance)) u100)))
+    
+    (asserts! (is-eq tx-sender (get buyer order)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-delivered order) ERR_NOT_DELIVERED)
+    (asserts! (get is-active insurance) ERR_NO_INSURANCE)
+    (asserts! (is-none (map-get? order-insurance-claims order-id)) ERR_CLAIM_EXISTS)
+    (asserts! (< (- stacks-block-height (get order-block order)) u144) ERR_CLAIM_EXPIRED)
+    
+    (map-set quality-claims claim-id {
+      buyer: tx-sender,
+      crop-id: (get crop-id order),
+      order-id: order-id,
+      claim-amount: claim-amount,
+      reason: reason,
+      claim-block: stacks-block-height,
+      is-resolved: false,
+      payout-amount: u0
+    })
+    
+    (map-set order-insurance-claims order-id claim-id)
+    (var-set next-claim-id (+ claim-id u1))
+    (ok claim-id)))
+
+(define-public (resolve-quality-claim (claim-id uint) (approve bool))
+  (let ((claim (unwrap! (map-get? quality-claims claim-id) ERR_CLAIM_NOT_FOUND)))
+    (let ((insurance (unwrap! (map-get? crop-insurance (get crop-id claim)) ERR_NO_INSURANCE)))
+      
+      (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+      (asserts! (not (get is-resolved claim)) ERR_ALREADY_DELIVERED)
+      (asserts! (> (- stacks-block-height (get claim-block claim)) u72) ERR_MEDIATION_ACTIVE)
+      
+      (if approve
+        (begin
+          (try! (as-contract (stx-transfer? (get claim-amount claim) tx-sender (get buyer claim))))
+          (map-set quality-claims claim-id (merge claim {
+            is-resolved: true,
+            payout-amount: (get claim-amount claim)
+          })))
+        (map-set quality-claims claim-id (merge claim {
+          is-resolved: true,
+          payout-amount: u0
+        })))
+      
+      (ok approve))))
+
+(define-read-only (get-crop-insurance (crop-id uint))
+  (map-get? crop-insurance crop-id))
+
+(define-read-only (get-quality-claim (claim-id uint))
+  (map-get? quality-claims claim-id))
+
+(define-read-only (get-order-claim (order-id uint))
+  (match (map-get? order-insurance-claims order-id)
+    claim-id (map-get? quality-claims claim-id)
+    none))
