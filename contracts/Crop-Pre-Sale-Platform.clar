@@ -411,3 +411,107 @@
   (match (map-get? order-insurance-claims order-id)
     claim-id (map-get? quality-claims claim-id)
     none))
+
+
+(define-data-var next-reputation-id uint u1)
+
+(define-map farmer-reputation
+  principal
+  {
+    total-orders: uint,
+    delivered-orders: uint,
+    total-reviews: uint,
+    rating-sum: uint,
+    quality-claims: uint,
+    reputation-score: uint,
+    last-updated: uint
+  }
+)
+
+(define-public (update-farmer-reputation-on-delivery (order-id uint))
+  (let ((order (unwrap! (map-get? orders order-id) ERR_CROP_NOT_FOUND)))
+    (let ((crop (unwrap! (map-get? crops (get crop-id order)) ERR_CROP_NOT_FOUND)))
+      (asserts! (get is-delivered order) ERR_NOT_DELIVERED)
+      
+      (let ((current-rep (default-to 
+        { total-orders: u0, delivered-orders: u0, total-reviews: u0, 
+          rating-sum: u0, quality-claims: u0, reputation-score: u50, last-updated: u0 }
+        (map-get? farmer-reputation (get farmer crop)))))
+        
+        (map-set farmer-reputation (get farmer crop) (merge current-rep {
+          total-orders: (+ (get total-orders current-rep) u1),
+          delivered-orders: (+ (get delivered-orders current-rep) u1),
+          reputation-score: (calculate-reputation-score 
+            (+ (get delivered-orders current-rep) u1)
+            (+ (get total-orders current-rep) u1)
+            (get total-reviews current-rep)
+            (get rating-sum current-rep)
+            (get quality-claims current-rep)),
+          last-updated: stacks-block-height
+        }))
+        (ok true)))))
+
+(define-public (update-farmer-reputation-on-review (review-id uint))
+  (let ((review (unwrap! (map-get? reviews review-id) ERR_CROP_NOT_FOUND)))
+    (let ((crop (unwrap! (map-get? crops (get crop-id review)) ERR_CROP_NOT_FOUND)))
+      
+      (let ((current-rep (default-to 
+        { total-orders: u0, delivered-orders: u0, total-reviews: u0, 
+          rating-sum: u0, quality-claims: u0, reputation-score: u50, last-updated: u0 }
+        (map-get? farmer-reputation (get farmer crop)))))
+        
+        (map-set farmer-reputation (get farmer crop) (merge current-rep {
+          total-reviews: (+ (get total-reviews current-rep) u1),
+          rating-sum: (+ (get rating-sum current-rep) (get rating review)),
+          reputation-score: (calculate-reputation-score 
+            (get delivered-orders current-rep)
+            (get total-orders current-rep)
+            (+ (get total-reviews current-rep) u1)
+            (+ (get rating-sum current-rep) (get rating review))
+            (get quality-claims current-rep)),
+          last-updated: stacks-block-height
+        }))
+        (ok true)))))
+
+(define-public (update-farmer-reputation-on-claim (claim-id uint))
+  (let ((claim (unwrap! (map-get? quality-claims claim-id) ERR_CLAIM_NOT_FOUND)))
+    (let ((crop (unwrap! (map-get? crops (get crop-id claim)) ERR_CROP_NOT_FOUND)))
+      (asserts! (and (get is-resolved claim) (> (get payout-amount claim) u0)) ERR_NOT_DELIVERED)
+      
+      (let ((current-rep (default-to 
+        { total-orders: u0, delivered-orders: u0, total-reviews: u0, 
+          rating-sum: u0, quality-claims: u0, reputation-score: u50, last-updated: u0 }
+        (map-get? farmer-reputation (get farmer crop)))))
+        
+        (map-set farmer-reputation (get farmer crop) (merge current-rep {
+          quality-claims: (+ (get quality-claims current-rep) u1),
+          reputation-score: (calculate-reputation-score 
+            (get delivered-orders current-rep)
+            (get total-orders current-rep)
+            (get total-reviews current-rep)
+            (get rating-sum current-rep)
+            (+ (get quality-claims current-rep) u1)),
+          last-updated: stacks-block-height
+        }))
+        (ok true)))))
+
+(define-read-only (calculate-reputation-score 
+  (delivered uint) (total uint) (review-count uint) (rating-sum uint) (claims uint))
+  (let ((delivery-rate (if (is-eq total u0) u100 (/ (* delivered u100) total)))
+        (avg-rating (if (is-eq review-count u0) u300 (/ (* rating-sum u100) review-count)))
+        (claim-penalty (if (> (* claims u5) u25) u25 (* claims u5)))
+        (base-score (+ (/ delivery-rate u2) (/ avg-rating u2)))
+        (final-score (if (> base-score claim-penalty) (- base-score claim-penalty) u0)))
+    (if (> final-score u1) final-score u1)))
+
+(define-read-only (get-farmer-reputation (farmer principal))
+  (default-to 
+    { total-orders: u0, delivered-orders: u0, total-reviews: u0, 
+      rating-sum: u0, quality-claims: u0, reputation-score: u50, last-updated: u0 }
+    (map-get? farmer-reputation farmer)))
+
+(define-read-only (get-farmer-delivery-rate (farmer principal))
+  (let ((rep (get-farmer-reputation farmer)))
+    (if (is-eq (get total-orders rep) u0)
+      u0
+      (/ (* (get delivered-orders rep) u100) (get total-orders rep)))))
