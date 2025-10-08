@@ -515,3 +515,76 @@
     (if (is-eq (get total-orders rep) u0)
       u0
       (/ (* (get delivered-orders rep) u100) (get total-orders rep)))))
+
+
+(define-constant PRICE_ADJUSTMENT_FACTOR u10)
+
+(define-map crop-base-price
+  uint
+  uint
+)
+
+(define-public (initialize-dynamic-pricing (crop-id uint))
+  (let ((crop (unwrap! (map-get? crops crop-id) ERR_CROP_NOT_FOUND)))
+    (asserts! (is-eq tx-sender (get farmer crop)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-none (map-get? crop-base-price crop-id)) ERR_INVALID_AMOUNT)
+    
+    (map-set crop-base-price crop-id (get price-per-unit crop))
+    (ok true)))
+
+(define-public (update-crop-price (crop-id uint))
+  (let ((crop (unwrap! (map-get? crops crop-id) ERR_CROP_NOT_FOUND)))
+    (let ((new-price (unwrap! (get-dynamic-price crop-id) ERR_CROP_NOT_FOUND)))
+      
+      (map-set crops crop-id (merge crop {
+        price-per-unit: new-price
+      }))
+      
+      (ok new-price))))
+
+(define-read-only (get-dynamic-price (crop-id uint))
+  (match (map-get? crops crop-id)
+    crop
+    (let (
+      (base-price (default-to (get price-per-unit crop) (map-get? crop-base-price crop-id)))
+      (total-qty (get total-quantity crop))
+      (available-qty (get available-quantity crop))
+      (harvest-block (get harvest-block crop))
+      (blocks-remaining (if (> harvest-block stacks-block-height) 
+                           (- harvest-block stacks-block-height) 
+                           u1))
+      (total-blocks (if (> harvest-block u0) harvest-block u1))
+      (time-factor (/ (* u100 (- total-blocks blocks-remaining)) total-blocks))
+      (scarcity-factor (if (> total-qty u0)
+                          (/ (* u100 (- total-qty available-qty)) total-qty)
+                          u0))
+      (combined-factor (/ (+ time-factor scarcity-factor) u2))
+      (price-increase (/ (* base-price combined-factor PRICE_ADJUSTMENT_FACTOR) u1000))
+      (final-price (+ base-price price-increase)))
+      (ok final-price))
+    ERR_CROP_NOT_FOUND))
+
+(define-read-only (get-price-breakdown (crop-id uint))
+  (match (map-get? crops crop-id)
+    crop
+    (let (
+      (base-price (default-to (get price-per-unit crop) (map-get? crop-base-price crop-id)))
+      (total-qty (get total-quantity crop))
+      (available-qty (get available-quantity crop))
+      (harvest-block (get harvest-block crop))
+      (blocks-remaining (if (> harvest-block stacks-block-height) 
+                           (- harvest-block stacks-block-height) 
+                           u1))
+      (total-blocks (if (> harvest-block u0) harvest-block u1))
+      (time-factor (/ (* u100 (- total-blocks blocks-remaining)) total-blocks))
+      (scarcity-factor (if (> total-qty u0)
+                          (/ (* u100 (- total-qty available-qty)) total-qty)
+                          u0)))
+      (ok {
+        base-price: base-price,
+        current-price: (unwrap-panic (get-dynamic-price crop-id)),
+        time-factor: time-factor,
+        scarcity-factor: scarcity-factor,
+        blocks-to-harvest: blocks-remaining
+      }))
+    ERR_CROP_NOT_FOUND))
