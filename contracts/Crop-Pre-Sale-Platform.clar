@@ -18,6 +18,13 @@
 (define-constant ERR_CLAIM_NOT_FOUND (err u115))
 (define-constant ERR_MEDIATION_ACTIVE (err u116))
 
+(define-constant ERR_INVALID_DISCOUNT (err u117))
+(define-constant ERR_BUNDLE_NOT_FOUND (err u118))
+(define-constant ERR_BUNDLE_INACTIVE (err u119))
+(define-constant ERR_BUNDLE_LIMIT (err u120))
+
+(define-data-var next-bundle-id uint u1)
+
 (define-data-var next-insurance-id uint u1)
 (define-data-var next-claim-id uint u1)
 
@@ -588,3 +595,109 @@
         blocks-to-harvest: blocks-remaining
       }))
     ERR_CROP_NOT_FOUND))
+
+(define-map crop-bundles
+  uint
+  {
+    farmer: principal,
+    name: (string-ascii 50),
+    crop-ids: (list 5 uint),
+    quantities: (list 5 uint),
+    discount-percentage: uint,
+    bundle-price: uint,
+    bundles-available: uint,
+    is-active: bool,
+    created-block: uint
+  }
+)
+
+(define-map bundle-purchases
+  uint
+  {
+    buyer: principal,
+    bundle-id: uint,
+    total-paid: uint,
+    purchase-block: uint
+  }
+)
+
+(define-map farmer-bundles
+  principal
+  (list 20 uint)
+)
+
+(define-public (create-crop-bundle
+  (name (string-ascii 50))
+  (crop-ids (list 5 uint))
+  (quantities (list 5 uint))
+  (discount-percentage uint)
+  (bundles-available uint))
+  (let ((bundle-id (var-get next-bundle-id)))
+    (asserts! (is-eq (len crop-ids) (len quantities)) ERR_INVALID_AMOUNT)
+    (asserts! (and (>= discount-percentage u1) (<= discount-percentage u30)) ERR_INVALID_DISCOUNT)
+    (asserts! (> bundles-available u0) ERR_INVALID_AMOUNT)
+    (asserts! (unwrap! (validate-bundle-crops crop-ids) ERR_CROP_NOT_FOUND) ERR_NOT_AUTHORIZED)
+    
+    (let ((total-price (calculate-bundle-total crop-ids quantities)))
+      (let ((discounted-price (- total-price (/ (* total-price discount-percentage) u100))))
+        
+        (map-set crop-bundles bundle-id {
+          farmer: tx-sender,
+          name: name,
+          crop-ids: crop-ids,
+          quantities: quantities,
+          discount-percentage: discount-percentage,
+          bundle-price: discounted-price,
+          bundles-available: bundles-available,
+          is-active: true,
+          created-block: stacks-block-height
+        })
+        
+        (map-set farmer-bundles tx-sender
+          (unwrap! (as-max-len?
+            (append (default-to (list) (map-get? farmer-bundles tx-sender)) bundle-id)
+            u20)
+            ERR_BUNDLE_LIMIT))
+        
+        (var-set next-bundle-id (+ bundle-id u1))
+        (ok bundle-id)))))
+
+(define-public (purchase-bundle (bundle-id uint))
+  (let ((bundle (unwrap! (map-get? crop-bundles bundle-id) ERR_BUNDLE_NOT_FOUND)))
+    (asserts! (get is-active bundle) ERR_BUNDLE_INACTIVE)
+    (asserts! (> (get bundles-available bundle) u0) ERR_INSUFFICIENT_QUANTITY)
+    
+    (try! (stx-transfer? (get bundle-price bundle) tx-sender (as-contract tx-sender)))
+    
+    (map-set crop-bundles bundle-id (merge bundle {
+      bundles-available: (- (get bundles-available bundle) u1)
+    }))
+    
+    (ok bundle-id)))
+
+(define-read-only (get-bundle (bundle-id uint))
+  (map-get? crop-bundles bundle-id))
+
+(define-read-only (get-farmer-bundles (farmer principal))
+  (default-to (list) (map-get? farmer-bundles farmer)))
+
+(define-private (validate-bundle-crops (crop-ids (list 5 uint)))
+  (ok (fold validate-single-crop crop-ids true)))
+
+(define-private (validate-single-crop (crop-id uint) (valid bool))
+  (and valid
+    (match (map-get? crops crop-id)
+      crop (and (is-eq (get farmer crop) tx-sender) (get is-active crop))
+      false)))
+
+(define-private (calculate-bundle-total (crop-ids (list 5 uint)) (quantities (list 5 uint)))
+  (fold + (map calculate-crop-cost 
+    (map make-crop-qty-tuple crop-ids quantities)) u0))
+
+(define-private (make-crop-qty-tuple (crop-id uint) (quantity uint))
+  {crop-id: crop-id, quantity: quantity})
+
+(define-private (calculate-crop-cost (item {crop-id: uint, quantity: uint}))
+  (match (map-get? crops (get crop-id item))
+    crop (* (get price-per-unit crop) (get quantity item))
+    u0))
